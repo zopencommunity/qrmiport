@@ -1,0 +1,16 @@
+log/
+log.DEV/
+log.STABLE/
+build/
+install/
+.pip-cache/
+.zoslib_hooks/
+
+# Ignore source directories created by zopen-build
+qrmi/
+lib/
+bin/
+*.o
+smoke_test.o
+.rust_prebuilt_config
+rust_transfer_manifest.txt

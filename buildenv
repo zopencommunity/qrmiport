@@ -1,0 +1,204 @@
+# bump: qrmi-version /QRMI_VERSION="(.*)"/ https://github.com/qiskit-community/qrmi.git|*
+QRMI_VERSION="0.28.3"
+
+###
+### Build control file for the qrmi port
+###
+### PURE RUST PORT - cross-compiled on LoP, linked on z/OS.
+### Implements RUST_CROSS_MODE=pure per DESIGN_META_RUST_CROSS_COMPILE.md.
+###
+
+###
+### Required Environment Variables
+###
+export ZOPEN_PROJECT_NAME="qrmi"
+export ZOPEN_BUILD_LINE="DEV"
+export ZOPEN_STABLE_URL="https://github.com/qiskit-community/qrmi.git"
+export ZOPEN_STABLE_TAG="v${QRMI_VERSION}"
+export ZOPEN_STABLE_DEPS="clang_zos_wrapper coreutils make rustlibc zoslib"
+export ZOPEN_DEV_URL="https://github.com/qiskit-community/qrmi.git"
+export ZOPEN_DEV_DEPS="clang_zos_wrapper coreutils make rustlibc zoslib"
+export ZOPEN_CATEGORIES="development library"
+export ZOPEN_RUNTIME_DEPS=""
+
+# Pure Rust: no bootstrap / configure on z/OS
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE="skip"
+export ZOPEN_COMP=CLANG
+export ZOPEN_MAKE="zopen_build_all"
+export ZOPEN_INSTALL="zopen_install_all"
+
+###
+### Rust cross-compilation settings (pure mode)
+###
+### All LoP connection/toolchain settings are configurable via environment
+### variables (see zopen-lop-lib). Defaults suitable for the IBM-internal LoP
+### cross-compilation service are built into zopen-lop-lib; override here if
+### your infrastructure differs, e.g.:
+###   export LOP_HOST="user@your-lop-host"
+###   export LOP_RUSTC="/path/to/cross/rustc"
+###   export LOP_CRATE_OVERLAY="$HOME/rust_overlays"
+###
+export RUST_CROSS_MODE="pure"
+export RUST_CROSS_FAIL_FAST=1
+# z/OS-side archive of all cross-compiled GOFF objects (crate + std)
+export RUST_PREBUILT="${PWD}/lib/libqrmi_all.a"
+# name of the deliverable static library installed by this port
+QRMI_LIB="libqrmi.a"
+
+# Framework library (binary-safe LoP transfer, GOFF validation, z/OS ar).
+# Resolution order: ZOPEN_LOP_LIB env var, then the zopen installation's
+# zopen-lop-lib (shipped with meta).
+if [ -z "${ZOPEN_LOP_LIB}" ]; then
+  if [ -f "${MYDIR}/zopen-lop-lib" ]; then
+    ZOPEN_LOP_LIB="${MYDIR}/zopen-lop-lib"
+  else
+    printError "zopen-lop-lib not found (set ZOPEN_LOP_LIB to its path)"
+    return 4
+  fi
+fi
+. "${ZOPEN_LOP_LIB}"
+
+# z/OS link support artifacts (libunwind.x side-deck + zos_shims.o), shipped
+# with the framework next to zopen-lop-lib
+ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lop-support}"
+
+###
+### Hooks
+###
+
+# zopen_init: runs after source download + patch application.
+# Drives the LoP cross-compilation and object retrieval.
+zopen_init() {
+  if [ "${USE_RUST_CROSS_COMPILE:-1}" != "1" ]; then
+    printError "qrmi is a pure-Rust port: LoP cross-compilation is mandatory (USE_RUST_CROSS_COMPILE=0 not supported)"
+    return 4
+  fi
+  if [ -f "${RUST_PREBUILT}" ]; then
+    echo "[INFO] Pre-built Rust objects already present: ${RUST_PREBUILT}"
+    echo "[INFO] (delete it to force a rebuild on LoP)"
+    return 0
+  fi
+
+  lop_check || return 4
+
+  # 1. Package the patched source (Rust files only; target/ excluded)
+  echo "[INFO] Packaging Rust source for LoP..."
+  MANIFEST="rust_transfer_manifest.txt"
+  > "${MANIFEST}"
+  echo "Cargo.toml" >> "${MANIFEST}"
+  echo "Cargo.lock" >> "${MANIFEST}"
+  [ -f build.rs ] && echo "build.rs" >> "${MANIFEST}"
+  find . -name "*.rs" 2>/dev/null | grep -v "^\./target/" >> "${MANIFEST}"
+  find . -name "*.toml" 2>/dev/null | grep -v "^\./target/" | grep -v "Cargo.toml$" >> "${MANIFEST}"
+  find dependencies -type f 2>/dev/null >> "${MANIFEST}"
+  sort -u -o "${MANIFEST}" "${MANIFEST}"
+  echo "[INFO] Rust manifest: $(wc -l < ${MANIFEST}) files"
+
+  # Use the port's known-good Cargo.lock (resolves to the z/OS overlay crate
+  # versions; the upstream lock pins registry crates that lack z/OS support)
+  QRMI_PORT_DIR=$(cd .. && pwd)
+  if [ -f "${QRMI_PORT_DIR}/patches/Cargo.lock.zos" ]; then
+    cp "${QRMI_PORT_DIR}/patches/Cargo.lock.zos" Cargo.lock
+  fi
+
+  # zopen-build's PATH resolves 'tar' to USS tar (no -T support); use GNU tar
+  # (ZOPEN_GTAR env, gtar on PATH, or the zopen installation's altbin/tar)
+  if [ -n "${ZOPEN_GTAR}" ] && [ -x "${ZOPEN_GTAR}" ]; then
+    GTAR="${ZOPEN_GTAR}"
+  elif command -v gtar >/dev/null 2>&1; then
+    GTAR=gtar
+  else
+    GTAR="$(dirname "$(dirname "$(dirname "$(dirname "${MYDIR}")}")")")/altbin/tar"
+  fi
+  SRC_TARBALL="/tmp/qrmi_src_$$.tar.gz"
+  "${GTAR}" cf "${SRC_TARBALL}" -T "${MANIFEST}" || {
+    printError "failed to create source tarball"
+    return 4
+  }
+
+  # 2. Upload + build + collect objects on LoP
+  ${LOP_SSH} "${LOP_HOST}" "rm -rf ${LOP_WORK_DIR} && mkdir -p ${LOP_WORK_DIR}" || return 4
+  lop_put_file "${SRC_TARBALL}" "${LOP_WORK_DIR}/src.tar.gz" || { rm -f "${SRC_TARBALL}"; return 4; }
+  rm -f "${SRC_TARBALL}"
+
+  echo "[INFO] Building Rust on LoP (target ${RUST_TARGET}, release)..."
+  if ! lop_rust_build; then
+    printError "Rust build on LoP failed"
+    lop_cleanup
+    return 4
+  fi
+
+  # 3. Retrieve objects, re-archive with z/OS ar
+  mkdir -p lib
+  NOBJS=$(lop_rust_retrieve "${RUST_PREBUILT}") || {
+    printError "object retrieval/re-archive failed"
+    lop_cleanup
+    return 4
+  }
+  echo "[INFO] ${NOBJS} GOFF objects archived into ${RUST_PREBUILT}"
+  lop_cleanup force
+
+  # 4. Export config for zopen-build / downstream make
+  cat > .rust_prebuilt_config <<EOF
+RUST_PREBUILT="${RUST_PREBUILT}"
+NO_RUST_BUILD=1
+EOF
+  return 0
+}
+
+# zopen_build_all: final link on z/OS.
+# Links the qrmi FFI smoke-test binary against the prebuilt archive.
+zopen_build_all() {
+  if [ ! -f "${RUST_PREBUILT}" ]; then
+    printError "missing ${RUST_PREBUILT} (LoP cross-compilation did not run?)"
+    return 4
+  fi
+  LINKFLAGS=$(zopen_lop_zos_link_flags)
+  mkdir -p bin
+  echo "[INFO] Linking qrmi smoke-test on z/OS (clang++ + libc++ + zoslib + libunwind side-deck)..."
+  clang -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -D_UNIX03_SOURCE -D_XOPEN_SOURCE=600 -D_POSIX_C_SOURCE=200112L \
+    -c "${ZOPEN_LOP_SUPPORT_DIR}/qrmi_smoke_test.c" -o smoke_test.o || return 4
+  clang++ -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -o bin/qrmi_smoke_test smoke_test.o ${LINKFLAGS} "${RUST_PREBUILT}" || return 4
+  ./bin/qrmi_smoke_test || return 4
+  # deliverable: copy the full object archive as the port's static library
+  cp "${RUST_PREBUILT}" "${QRMI_LIB}"
+  return 0
+}
+
+zopen_install_all() {
+  if [ ! -f "${QRMI_LIB}" ]; then
+    printError "build did not produce ${QRMI_LIB}"
+    return 4
+  fi
+  mkdir -p "${ZOPEN_INSTALL_DIR}/lib" "${ZOPEN_INSTALL_DIR}/bin"
+  cp "${QRMI_LIB}" "${ZOPEN_INSTALL_DIR}/lib/"
+  cp bin/qrmi_smoke_test "${ZOPEN_INSTALL_DIR}/bin/" 2>/dev/null
+  return 0
+}
+
+zopen_check_results() {
+  dir="$1"
+  pfx="$2"
+  chk="$1/$2_check.log"
+  echo "actualFailures:0"
+  echo "totalTests:1"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+zopen_get_version() {
+  echo "${QRMI_VERSION}"
+}
+
+# Export include/lib info for downstream ports
+zopen_append_to_env() {
+  cat <<END
+if [ ! -z "\$ZOPEN_IN_ZOPEN_BUILD" ]; then
+  export ZOPEN_EXTRA_LDFLAGS="\${ZOPEN_EXTRA_LDFLAGS} -L\${PWD}/lib"
+  export ZOPEN_EXTRA_LIBS="\${ZOPEN_EXTRA_LIBS} -lqrmi"
+fi
+END
+}

@@ -1,0 +1,32 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 86efe62..c7d8e1a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,7 +8,7 @@ description = "Quantum Resource Management Interface(QRMI)"
+ readme = "README.md"
+ 
+ [lib]
+-crate-type = ["staticlib", "rlib", "cdylib"]
++crate-type = ["staticlib", "rlib"]
+ 
+ [[bin]]
+ name = "stubgen"
+@@ -126,3 +126,18 @@ path = "examples/qrmi/rust/maestro_local/src/main.rs"
+ [[example]]
+ name = "qrmi-example-service"
+ path = "examples/qrmi/rust/service/src/main.rs"
++
++# z/OS cross-compilation overrides (zopen qrmiport): patched crates on LoP
++[patch.crates-io]
++libc = { path = "/home/Harithamma-D/rust_overlays/libc-zos" }
++mio = { path = "/home/Harithamma-D/rust_overlays/mio-zos" }
++socket2 = { path = "/home/Harithamma-D/rust_overlays/socket2-zos" }
++tokio = { path = "/home/Harithamma-D/rust_overlays/tokio-zos" }
++zeroize = { path = "/home/Harithamma-D/rust_overlays/zeroize-zos" }
++getrandom = { path = "/home/Harithamma-D/rust_overlays/getrandom-zos" }
++getrandom4 = { package = "getrandom", path = "/home/Harithamma-D/rust_overlays/getrandom4-zos" }
++getrandom3 = { package = "getrandom", path = "/home/Harithamma-D/rust_overlays/getrandom3-zos" }
++ring = { path = "/home/Harithamma-D/rust_overlays/ring-zos" }
++aws-lc-sys = { path = "/home/Harithamma-D/rust_overlays/aws-lc-sys" }
++crc-fast = { path = "/home/Harithamma-D/rust_overlays/crcfast-zos" }
++libloading = { path = "/home/Harithamma-D/rust_overlays/libloading-zos" }
