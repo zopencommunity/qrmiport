@@ -1,5 +1,5 @@
 # bump: qrmi-version /QRMI_VERSION="(.*)"/ https://github.com/qiskit-community/qrmi.git|*
-QRMI_VERSION="0.28.3"
+QRMI_VERSION="0.28.4"
 
 ###
 ### Build control file for the qrmi port
