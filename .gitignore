@@ -14,3 +14,4 @@ bin/
 smoke_test.o
 .rust_prebuilt_config
 rust_transfer_manifest.txt
+lop-env.local

@@ -14,7 +14,7 @@ QRMI_VERSION="0.29.4"
 export ZOPEN_PROJECT_NAME="qrmi"
 export ZOPEN_BUILD_LINE="DEV"
 export ZOPEN_STABLE_URL="https://github.com/qiskit-community/qrmi.git"
-export ZOPEN_STABLE_TAG="v${QRMI_VERSION}"
+export ZOPEN_STABLE_TAG="${QRMI_VERSION}"
 export ZOPEN_STABLE_DEPS="clang_zos_wrapper coreutils make rustlibc zoslib"
 export ZOPEN_DEV_URL="https://github.com/qiskit-community/qrmi.git"
 export ZOPEN_DEV_DEPS="clang_zos_wrapper coreutils make rustlibc zoslib"
@@ -41,22 +41,42 @@ export ZOPEN_INSTALL="zopen_install_all"
 ###
 export RUST_CROSS_MODE="pure"
 export RUST_CROSS_FAIL_FAST=1
+# site-local LoP configuration (gitignored): LOP_HOST, LOP_RUSTC, ...
+_SITE_ENV="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lop-env.local"
+[ -f "${_SITE_ENV}" ] && . "${_SITE_ENV}"
 # z/OS-side archive of all cross-compiled GOFF objects (crate + std)
 export RUST_PREBUILT="${PWD}/lib/libqrmi_all.a"
 # name of the deliverable static library installed by this port
 QRMI_LIB="libqrmi.a"
 
 # Framework library (binary-safe LoP transfer, GOFF validation, z/OS ar).
-# Resolution order: ZOPEN_LOP_LIB env var, then the zopen installation's
-# zopen-lop-lib (shipped with meta).
+# Resolution order: ZOPEN_LOP_LIB env var, then the port-shipped copy
+# (resolved via BASH_SOURCE = this buildenv's port dir -- NOT $MYDIR,
+# which points at zopen-build's own dir once the framework re-sources
+# this file), then the zopen installation's zopen-lop-lib.
 if [ -z "${ZOPEN_LOP_LIB}" ]; then
-  if [ -f "${MYDIR}/zopen-lop-lib" ]; then
+  _portdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -f "${_portdir}/zopen-lop-lib" ]; then
+    ZOPEN_LOP_LIB="${_portdir}/zopen-lop-lib"
+  elif [ -f "${MYDIR}/zopen-lop-lib" ]; then
     ZOPEN_LOP_LIB="${MYDIR}/zopen-lop-lib"
   else
     printError "zopen-lop-lib not found (set ZOPEN_LOP_LIB to its path)"
     return 4
   fi
 fi
+# resolve the port root at source time (BASH_SOURCE is unreliable once
+# zopen-build re-sources this file from its own context)
+if [ -z "${QRMI_PORT_ROOT:-}" ]; then
+  for _d in "$(pwd)" "$(dirname "${BASH_SOURCE[0]}")"; do
+    if [ -f "${_d}/buildenv" ] && [ -d "${_d}/patches" ]; then
+      QRMI_PORT_ROOT="${_d}"
+      break
+    fi
+  done
+fi
+export QRMI_PORT_ROOT="${QRMI_PORT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)}"
+
 . "${ZOPEN_LOP_LIB}"
 
 # z/OS link support artifacts (libunwind.x side-deck + zos_shims.o), shipped
@@ -155,6 +175,14 @@ zopen_build_all() {
     return 4
   fi
   LINKFLAGS=$(zopen_lop_zos_link_flags)
+  # compile the link-support ships (zos_shims.o etc.) if not built yet
+  if [ ! -f "${ZOPEN_LOP_SUPPORT_DIR}/zos_shims.o" ]; then
+    for _sc in "${ZOPEN_LOP_SUPPORT_DIR}"/*.c; do
+      [ -f "${_sc}" ] || continue
+      "${ZOS_CLANG}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+        -c "${_sc}" -o "${_sc%.c}.o" || return 4
+    done
+  fi
   mkdir -p bin
   echo "[INFO] Linking qrmi smoke-test on z/OS (clang++ + libc++ + zoslib + libunwind side-deck)..."
   clang -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
@@ -198,16 +226,31 @@ END
 export ZOPEN_CHECK="zopen_check"
 zopen_check()
 {
-  # run the installed qrmi FFI smoke-test binary
-  _port_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  bash "${_port_dir}/patches/smoke_test.sh" "${ZOPEN_INSTALL_DIR}/bin/qrmi_smoke_test"
+  # run the qrmi FFI smoke-test binary; check runs BEFORE install, so
+  # fall back to the build-tree binary
+  _bin=""
+  [ -x "${ZOPEN_INSTALL_DIR}/bin/qrmi_smoke_test" ] && _bin="${ZOPEN_INSTALL_DIR}/bin/qrmi_smoke_test"
+  [ -z "${_bin}" ] && [ -x ./bin/qrmi_smoke_test ] && _bin="./bin/qrmi_smoke_test"
+  [ -z "${_bin}" ] && [ -x "${QRMI_PORT_ROOT}/qrmi/bin/qrmi_smoke_test" ] && _bin="${QRMI_PORT_ROOT}/qrmi/bin/qrmi_smoke_test"
+  if [ -z "${_bin}" ]; then
+    echo "SMOKE_TOTAL=1 SMOKE_PASS=0"
+    return 1
+  fi
+  bash "${QRMI_PORT_ROOT}/patches/smoke_test.sh" "${_bin}"
 }
 zopen_check_results()
 {
   dir="$1"; pfx="$2"
-  chk="${dir}/${pfx}check.log"
-  total=$(grep -m1 'SMOKE_TOTAL=' "${chk}" 2>/dev/null | sed 's/.*SMOKE_TOTAL=//' | awk '{print $1}')
-  pass=$(grep -m1 'SMOKE_PASS=' "${chk}" 2>/dev/null | sed 's/.*SMOKE_PASS=//' | awk '{print $1}')
+  # pure-shell parse (restricted check shell; log is ${pfx}_check.log)
+  total=0; pass=0
+  while IFS= read -r _line; do
+    case "${_line}" in
+      *SMOKE_TOTAL=*) total=${_line#*SMOKE_TOTAL=}; total=${total%%[!0-9]*};;
+    esac
+    case "${_line}" in
+      *SMOKE_PASS=*) pass=${_line#*SMOKE_PASS=}; pass=${pass%%[!0-9]*};;
+    esac
+  done < "${dir}/${pfx}_check.log" 2>/dev/null
   echo "totalTests:${total:-0}"
   echo "actualFailures:$(( ${total:-0} - ${pass:-0} ))"
   echo "expectedFailures:0"
